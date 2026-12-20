@@ -1,0 +1,101 @@
+name: Build Freebuff APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      NEXT_PUBLIC_CB_ENVIRONMENT: prod
+      NEXT_PUBLIC_CODEBUFF_APP_URL: https://codebuff.com
+      NEXT_PUBLIC_SUPPORT_EMAIL: support@freebuff.com
+      NEXT_PUBLIC_POSTHOG_API_KEY: ci-not-a-key
+      NEXT_PUBLIC_POSTHOG_HOST_URL: https://us.i.posthog.com
+      NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ci-not-a-key
+      NEXT_PUBLIC_STRIPE_CUSTOMER_PORTAL: https://billing.stripe.com/p/login/test
+      NEXT_PUBLIC_WEB_PORT: '3000'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get Freebuff source
+        uses: actions/checkout@v4
+        with:
+          repository: CodebuffAI/freebuff
+          path: freebuff-src
+
+      - name: Read Bun version
+        id: bunv
+        run: echo "v=$(cat freebuff-src/.bun-version)" >> "$GITHUB_OUTPUT"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ steps.bunv.outputs.v }}
+
+      - name: Build Freebuff for linux-arm64 (same as the PC Linux build)
+        working-directory: freebuff-src
+        run: |
+          bun install --frozen-lockfile
+          rm -rf node_modules/dts-bundle-generator/node_modules/typescript
+          sed -i "s#\['run', '--cwd', '../sdk', 'build'\]#['run', '--cwd', '../sdk', 'build', '--no-types']#" cli/scripts/build-binary.ts
+          OVERRIDE_TARGET=bun-linux-arm64 OVERRIDE_PLATFORM=linux OVERRIDE_ARCH=arm64 \
+            bun freebuff/cli/build.ts 1.0.0-android
+          ls -la cli/bin
+
+      - name: Build Debian arm64 rootfs (git, bash, ripgrep, curl...)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap qemu-user-static binfmt-support xz-utils binutils
+          sudo debootstrap --arch=arm64 --variant=minbase \
+            --include=git,ripgrep,curl,ca-certificates,less,nano,procps,openssh-client,locales \
+            bookworm rootfs http://deb.debian.org/debian
+          sudo mkdir -p rootfs/opt/freebuff
+          sudo cp freebuff-src/cli/bin/freebuff freebuff-src/cli/bin/tree-sitter.wasm rootfs/opt/freebuff/
+          sudo chmod 755 rootfs/opt/freebuff/freebuff
+          sudo ln -sf /opt/freebuff/freebuff rootfs/usr/local/bin/freebuff
+          sudo mkdir -p rootfs/root/projects
+          sudo rm -rf rootfs/var/cache/apt/archives/* rootfs/var/lib/apt/lists/* rootfs/usr/share/doc/* rootfs/usr/share/man/*
+
+      - name: Smoke test inside the rootfs (qemu arm64)
+        run: |
+          sudo cp /usr/bin/qemu-aarch64-static rootfs/usr/bin/
+          sudo chroot rootfs /usr/bin/git --version
+          sudo chroot rootfs /usr/bin/rg --version
+          sudo chroot rootfs /usr/local/bin/freebuff --version
+          sudo rm rootfs/usr/bin/qemu-aarch64-static
+
+      - name: Pack rootfs + fetch proot
+        run: |
+          mkdir -p app/src/main/assets
+          sudo tar --numeric-owner --owner=0 --group=0 -C rootfs -cf - . | xz -T0 -6 > app/src/main/assets/rootfs.tar.xz
+          ls -la app/src/main/assets
+          python3 tools/fetch_proot.py app/src/main/assets/proot
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK
+        run: gradle --no-daemon :app:assembleDebug
+
+      - name: Name the APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk freebuff-android.apk && ls -la freebuff-android.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebuff-android-apk
+          path: freebuff-android.apk
+          compression-level: 0
+
+      - name: Publish release (download link for your phone)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" freebuff-android.apk --title "Freebuff Android build ${{ github.run_number }}" --notes "Sideload this APK."
